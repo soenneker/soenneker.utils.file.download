@@ -46,8 +46,8 @@
 
     <ItemGroup>
         <PackageReference Include="Kevlar" Version="1.5.2" />
-        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2377" />
-        <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2196" />
+        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2378" />
+        <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2197" />
         <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1299" />
         <PackageReference Include="System.Threading.RateLimiting" Version="11.0.1" />
     </ItemGroup>

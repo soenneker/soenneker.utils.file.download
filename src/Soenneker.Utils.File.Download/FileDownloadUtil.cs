@@ -8,7 +8,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Kevlar;
+using Soenneker.Utils.Retry;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.Utils.File.Abstract;
@@ -30,9 +30,8 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
     private const int _maxCachedRetryPolicies = 32;
     private static readonly TimeSpan _progressLogInterval = TimeSpan.FromSeconds(2);
 
-    // Small cache to avoid building Kevlar shields per call
     // Key = (maxRetries, baseDelaySecondsBits)
-    private static readonly ConcurrentDictionary<(int maxRetries, long baseDelayBits), Shield<string?>> _retryShields = new();
+    private static readonly ConcurrentDictionary<(int maxRetries, long baseDelayBits), RetryPolicy> _retryPolicies = new();
 
     public FileDownloadUtil(ILogger<FileDownloadUtil> logger, IHttpClientCache httpClientCache, IPathUtil pathUtil, IFileUtil fileUtil)
     {
@@ -160,10 +159,10 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         client ??= await _httpClientCache.Get(nameof(FileDownloadUtil), cancellationToken: cancellationToken)
                                          .NoSync();
 
-        Shield<string?> shield = GetOrCreateRetryShield(maxRetryAttempts, baseDelaySeconds);
+        RetryPolicy policy = GetOrCreateRetryPolicy(maxRetryAttempts, baseDelaySeconds);
 
-        return await shield.ExecuteAsync(ct => Download(uri, filePath, directory, fileExtension, client, log, ct), cancellationToken)
-                           .NoSync();
+        return await policy.RunAsync(ct => Download(uri, filePath, directory, fileExtension, client, log, ct), cancellationToken,
+            retryIf: static result => result is null).NoSync();
     }
 
     public ValueTask<string?> DownloadWithRetry(string uri, string? filePath = null, string? directory = null, string? fileExtension = null,
@@ -284,7 +283,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         return ValueTask.CompletedTask;
     }
 
-    private static Shield<string?> GetOrCreateRetryShield(int maxRetryAttempts, double baseDelaySeconds)
+    private static RetryPolicy GetOrCreateRetryPolicy(int maxRetryAttempts, double baseDelaySeconds)
     {
         // Normalize key
         if (maxRetryAttempts <= 0)
@@ -296,25 +295,22 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         long bits = BitConverter.DoubleToInt64Bits(baseDelaySeconds);
         (int maxRetryAttempts, long bits) key = (maxRetryAttempts, bits);
 
-        if (_retryShields.TryGetValue(key, out Shield<string?>? cached))
+        if (_retryPolicies.TryGetValue(key, out RetryPolicy? cached))
             return cached;
 
-        Shield<string?> created = CreateRetryShield(key);
+        RetryPolicy created = CreateRetryPolicy(key);
 
-        if (_retryShields.Count >= _maxCachedRetryPolicies)
+        if (_retryPolicies.Count >= _maxCachedRetryPolicies)
             return created;
 
-        return _retryShields.GetOrAdd(key, created);
+        return _retryPolicies.GetOrAdd(key, created);
     }
 
-    private static Shield<string?> CreateRetryShield((int maxRetries, long baseDelayBits) key)
+    private static RetryPolicy CreateRetryPolicy((int maxRetries, long baseDelayBits) key)
     {
         int retries = key.maxRetries;
         double baseSeconds = BitConverter.Int64BitsToDouble(key.baseDelayBits);
 
-        return Shield.For<string?>()
-                     .When<Exception>(static exception => exception is not OperationCanceledException)
-                     .OrResult(static result => result is null)
-                     .Retry(retries, Backoff.Custom(attempt => TimeSpan.FromSeconds(Math.Pow(baseSeconds, attempt))));
+        return new RetryPolicy(retries, Backoff.Custom(attempt => TimeSpan.FromSeconds(Math.Pow(baseSeconds, attempt))));
     }
 }

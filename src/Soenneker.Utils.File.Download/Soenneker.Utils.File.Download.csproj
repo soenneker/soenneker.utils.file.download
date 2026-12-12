@@ -46,9 +46,9 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Utils.Retry" Version="11.0.1" />
-        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2382" />
+        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2383" />
         <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2200" />
-        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1299" />
+        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1300" />
         <PackageReference Include="System.Threading.RateLimiting" Version="11.0.1" />
     </ItemGroup>
     <ItemGroup>

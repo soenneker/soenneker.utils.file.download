@@ -61,16 +61,20 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
 
         await Parallel.ForEachAsync(uris, options, async (uri, ct) =>
                       {
+                          string? reservedPath = null;
                           try
                           {
-                              string filePath = await _pathUtil.GetUniqueFilePathFromUri(directory, uri, ct)
-                                                               .NoSync();
+                              reservedPath = await _pathUtil.GetUniqueFilePathFromUri(directory, uri, ct)
+                                  .NoSync();
 
-                              string? downloaded = await Download(uri, filePath, null, null, client, log, ct)
+                              string? downloaded = await Download(uri, reservedPath, null, null, client, log, ct)
                                   .NoSync();
 
                               if (downloaded is not null)
+                              {
+                                  reservedPath = null;
                                   results.Add(downloaded);
+                              }
                           }
                           catch (OperationCanceledException) when (ct.IsCancellationRequested)
                           {
@@ -80,6 +84,21 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                           {
                               if (log)
                                   _logger.LogError(ex, "Error downloading file from {Uri}", uri);
+                          }
+                          finally
+                          {
+                              if (reservedPath is not null)
+                              {
+                                  try
+                                  {
+                                      System.IO.File.Delete(reservedPath);
+                                  }
+                                  catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                  {
+                                      if (log)
+                                          _logger.LogWarning(ex, "Could not remove download reservation {Path}", reservedPath);
+                                  }
+                              }
                           }
                       })
                       .NoSync();

@@ -1,5 +1,6 @@
 using System.Threading.Tasks;
 using System.IO;
+using System.Net.Http;
 using System.Threading;
 using Soenneker.Utils.File.Download.Abstract;
 using Soenneker.Tests.HostedUnit;
@@ -15,6 +16,30 @@ public class FileDownloadUtilTests : HostedUnitTest
     public FileDownloadUtilTests(Host host) : base(host)
     {
         _util = Resolve<IFileDownloadUtil>(true);
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Download_preserves_the_response_body(bool log, CancellationToken cancellationToken)
+    {
+        byte[] payload = new byte[150_000];
+        new System.Random(42).NextBytes(payload);
+        using var client = new HttpClient(new DownloadHandler(payload));
+        DirectoryInfo directory = System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = System.IO.Path.Combine(directory.FullName, "response.bin");
+            string? result = await _util.Download("https://example.invalid/response.bin", filePath: path, client: client,
+                log: log, cancellationToken: cancellationToken);
+            await Assert.That(result).IsEqualTo(path);
+            byte[] saved = await System.IO.File.ReadAllBytesAsync(path, cancellationToken);
+            await Assert.That(System.Linq.Enumerable.SequenceEqual(saved, payload)).IsTrue();
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
     }
 
     [Test]

@@ -3,7 +3,6 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -50,7 +49,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         HttpClient client = await _httpClientCache.Get(nameof(FileDownloadUtil), cancellationToken: cancellationToken)
                                                   .NoSync();
 
-        var results = new ConcurrentBag<string>();
+        var results = new List<string>(uris.Count);
 
         var options = new ParallelOptions
         {
@@ -72,7 +71,8 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                               if (downloaded is not null)
                               {
                                   reservedPath = null;
-                                  results.Add(downloaded);
+                                  lock (results)
+                                      results.Add(downloaded);
                               }
                           }
                           catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -102,8 +102,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                       })
                       .NoSync();
 
-        // Bag -> List (one allocation). Use IsEmpty to avoid O(n) Count.
-        return results.IsEmpty ? [] : results.ToList();
+        return results;
     }
 
     public async ValueTask<string?> Download(string uri, string? filePath = null, string? directory = null, string? fileExtension = null,
@@ -203,20 +202,25 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         }
     }
 
-    private async ValueTask CopyToFile(string uri, string filePath, Stream source, long? contentLength, bool log, CancellationToken cancellationToken)
+    private ValueTask CopyToFile(string uri, string filePath, Stream source, long? contentLength, bool log, CancellationToken cancellationToken)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
+        if (log && _logger.IsEnabled(LogLevel.Information))
+            return CopyWithProgress(uri, filePath, source, contentLength, cancellationToken);
+
+        return _fileUtil.WriteAtomically(filePath, (destination, ct) => new ValueTask(source.CopyToAsync(destination, _bufferSize, ct)),
+            log: false, cancellationToken);
+    }
+
+    private async ValueTask CopyWithProgress(string uri, string filePath, Stream source, long? contentLength, CancellationToken cancellationToken)
+    {
+        if (contentLength is > 0)
+            _logger.LogInformation("Starting download from {uri} to {filePath} ({contentLength} bytes)", uri, filePath, contentLength.Value);
+        else
+            _logger.LogInformation("Starting download from {uri} to {filePath} (unknown size)", uri, filePath);
+
         long totalBytesRead = 0;
         DateTimeOffset nextProgressLogAt = DateTimeOffset.UtcNow.Add(_progressLogInterval);
-
-        if (log)
-        {
-            if (contentLength is > 0)
-                _logger.LogInformation("Starting download from {uri} to {filePath} ({contentLength} bytes)", uri, filePath, contentLength.Value);
-            else
-                _logger.LogInformation("Starting download from {uri} to {filePath} (unknown size)", uri, filePath);
-        }
-
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
         try
         {
             await _fileUtil.WriteAtomically(filePath, async (fileStream, ct) =>
@@ -233,9 +237,6 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                                     .NoSync();
 
                     totalBytesRead += bytesRead;
-
-                    if (!log)
-                        continue;
 
                     DateTimeOffset now = DateTimeOffset.UtcNow;
 
@@ -263,8 +264,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        if (log)
-            _logger.LogInformation("Finished download from {uri} to {filePath} ({bytesDownloaded} bytes)", uri, filePath, totalBytesRead);
+        _logger.LogInformation("Finished download from {uri} to {filePath} ({bytesDownloaded} bytes)", uri, filePath, totalBytesRead);
     }
 
     /// <summary>

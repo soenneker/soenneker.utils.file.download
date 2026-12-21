@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
@@ -20,6 +21,21 @@ namespace Soenneker.Utils.File.Download;
 /// <inheritdoc cref="IFileDownloadUtil"/>
 public sealed class FileDownloadUtil : IFileDownloadUtil
 {
+    private static readonly Action<ILogger, string, string, long, Exception?> _start =
+        LoggerMessage.Define<string, string, long>(LogLevel.Information, default, "Starting download from {uri} to {filePath} ({contentLength} bytes)");
+
+    private static readonly Action<ILogger, string, string, Exception?> _startUnknown =
+        LoggerMessage.Define<string, string>(LogLevel.Information, default, "Starting download from {uri} to {filePath} (unknown size)");
+
+    private static readonly Action<ILogger, string, int, long, long, Exception?> _progress =
+        LoggerMessage.Define<string, int, long, long>(LogLevel.Information, default, "Download progress for {uri}: {percentage}% ({bytesDownloaded}/{totalBytes} bytes)");
+
+    private static readonly Action<ILogger, string, long, Exception?> _progressUnknown =
+        LoggerMessage.Define<string, long>(LogLevel.Information, default, "Download progress for {uri}: {bytesDownloaded} bytes");
+
+    private static readonly Action<ILogger, string, string, long, Exception?> _finished =
+        LoggerMessage.Define<string, string, long>(LogLevel.Information, default, "Finished download from {uri} to {filePath} ({bytesDownloaded} bytes)");
+
     private readonly ILogger<FileDownloadUtil> _logger;
     private readonly IHttpClientCache _httpClientCache;
     private readonly IPathUtil _pathUtil;
@@ -40,12 +56,17 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         _fileUtil = fileUtil;
     }
 
-    public async ValueTask<List<string>> DownloadMultiple(string directory, List<string> uris, int maxConcurrentDownloads,
+    public ValueTask<List<string>> DownloadMultiple(string directory, List<string> uris, int maxConcurrentDownloads,
         bool log = true, CancellationToken cancellationToken = default)
     {
-        if (uris.Count == 0)
-            return [];
+        return uris is { Count: 0 }
+            ? ValueTask.FromResult(new List<string>())
+            : DownloadMultipleCore(directory, uris, maxConcurrentDownloads, log, cancellationToken);
+    }
 
+    private async ValueTask<List<string>> DownloadMultipleCore(string directory, List<string> uris, int maxConcurrentDownloads,
+        bool log, CancellationToken cancellationToken)
+    {
         HttpClient client = await _httpClientCache.Get(nameof(FileDownloadUtil), cancellationToken: cancellationToken)
                                                   .NoSync();
 
@@ -81,7 +102,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                           }
                           catch (Exception ex)
                           {
-                              if (log)
+                              if (log && _logger.IsEnabled(LogLevel.Error))
                                   _logger.LogError(ex, "Error downloading file from {Uri}", uri);
                           }
                           finally
@@ -94,7 +115,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                                   }
                                   catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                                   {
-                                      if (log)
+                                      if (log && _logger.IsEnabled(LogLevel.Warning))
                                           _logger.LogWarning(ex, "Could not remove download reservation {Path}", reservedPath);
                                   }
                               }
@@ -133,7 +154,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
             await using Stream input = await response.Content.ReadAsStreamAsync(cancellationToken)
                                                      .NoSync();
 
-            await CopyToFile(uri, filePath, input, response.Content.Headers.ContentLength, log, cancellationToken)
+            await CopyToFile(uri, filePath, input, response.Content, log, cancellationToken)
                 .NoSync();
 
             return filePath;
@@ -144,7 +165,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Failed to download file from URI ({uri})", uri);
 
             return null;
@@ -184,7 +205,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
             await using Stream responseStream = await response.Content.ReadAsStreamAsync(cancellationToken)
                                                               .NoSync();
 
-            await CopyToFile(uri, filePath, responseStream, response.Content.Headers.ContentLength, log, cancellationToken)
+            await CopyToFile(uri, filePath, responseStream, response.Content, log, cancellationToken)
                 .NoSync();
 
             return filePath;
@@ -195,18 +216,23 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Failed to download file from URI ({uri})", uri);
 
             return null;
         }
     }
 
-    private ValueTask CopyToFile(string uri, string filePath, Stream source, long? contentLength, bool log, CancellationToken cancellationToken)
+    private ValueTask CopyToFile(string uri, string filePath, Stream source, HttpContent content, bool log, CancellationToken cancellationToken)
     {
         if (log && _logger.IsEnabled(LogLevel.Information))
-            return CopyWithProgress(uri, filePath, source, contentLength, cancellationToken);
+            return CopyWithProgress(uri, filePath, source, content.Headers.ContentLength, cancellationToken);
 
+        return CopyWithoutProgress(filePath, source, cancellationToken);
+    }
+
+    private ValueTask CopyWithoutProgress(string filePath, Stream source, CancellationToken cancellationToken)
+    {
         return _fileUtil.WriteAtomically(filePath, (destination, ct) => new ValueTask(source.CopyToAsync(destination, _bufferSize, ct)),
             log: false, cancellationToken);
     }
@@ -214,20 +240,21 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
     private async ValueTask CopyWithProgress(string uri, string filePath, Stream source, long? contentLength, CancellationToken cancellationToken)
     {
         if (contentLength is > 0)
-            _logger.LogInformation("Starting download from {uri} to {filePath} ({contentLength} bytes)", uri, filePath, contentLength.Value);
+            _start(_logger, uri, filePath, contentLength.Value, null);
         else
-            _logger.LogInformation("Starting download from {uri} to {filePath} (unknown size)", uri, filePath);
+            _startUnknown(_logger, uri, filePath, null);
 
         long totalBytesRead = 0;
-        DateTimeOffset nextProgressLogAt = DateTimeOffset.UtcNow.Add(_progressLogInterval);
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
-        try
+        await _fileUtil.WriteAtomically(filePath, async (fileStream, ct) =>
         {
-            await _fileUtil.WriteAtomically(filePath, async (fileStream, ct) =>
+            long lastProgress = Stopwatch.GetTimestamp();
+            int size = contentLength is >= 0 and < _bufferSize ? Math.Max(4096, (int)contentLength.Value) : _bufferSize;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+            try
             {
                 while (true)
                 {
-                    int bytesRead = await source.ReadAsync(buffer.AsMemory(0, _bufferSize), ct)
+                    int bytesRead = await source.ReadAsync(buffer.AsMemory(0, size), ct)
                                                 .NoSync();
 
                     if (bytesRead == 0)
@@ -238,33 +265,31 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
 
                     totalBytesRead += bytesRead;
 
-                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    long now = Stopwatch.GetTimestamp();
 
-                    if (now < nextProgressLogAt)
+                    if (Stopwatch.GetElapsedTime(lastProgress, now) < _progressLogInterval)
                         continue;
 
-                    nextProgressLogAt = now.Add(_progressLogInterval);
+                    lastProgress = now;
 
                     if (contentLength is > 0)
                     {
                         int percentage = (int) Math.Min(100, totalBytesRead * 100 / contentLength.Value);
-                        _logger.LogInformation("Download progress for {uri}: {percentage}% ({bytesDownloaded}/{totalBytes} bytes)", uri, percentage,
-                            totalBytesRead, contentLength.Value);
+                        _progress(_logger, uri, percentage, totalBytesRead, contentLength.Value, null);
                     }
                     else
                     {
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Download progress for {uri}: {bytesDownloaded} bytes", uri, totalBytesRead);
+                        _progressUnknown(_logger, uri, totalBytesRead, null);
                     }
                 }
-            }, log: false, cancellationToken).NoSync();
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }, log: false, cancellationToken).NoSync();
 
-        _logger.LogInformation("Finished download from {uri} to {filePath} ({bytesDownloaded} bytes)", uri, filePath, totalBytesRead);
+        _finished(_logger, uri, filePath, totalBytesRead, null);
     }
 
     /// <summary>

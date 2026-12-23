@@ -1,3 +1,4 @@
+using Soenneker.Utils.File.Abstract;
 using System.Threading.Tasks;
 using System.IO;
 using System.Net.Http;
@@ -33,7 +34,7 @@ public class FileDownloadUtilTests : HostedUnitTest
             string? result = await _util.Download("https://example.invalid/response.bin", filePath: path, client: client,
                 log: log, cancellationToken: cancellationToken);
             await Assert.That(result).IsEqualTo(path);
-            byte[] saved = await System.IO.File.ReadAllBytesAsync(path, cancellationToken);
+            byte[] saved = await Resolve<IFileUtil>(true).ReadToBytes(path, cancellationToken: cancellationToken);
             await Assert.That(System.Linq.Enumerable.SequenceEqual(saved, payload)).IsTrue();
         }
         finally
@@ -49,11 +50,11 @@ public class FileDownloadUtilTests : HostedUnitTest
         string existing = System.IO.Path.Combine(directory.FullName, "file.txt");
         try
         {
-            await System.IO.File.WriteAllTextAsync(existing, "original", cancellationToken);
+            await Resolve<IFileUtil>(true).Write(existing, "original", cancellationToken: cancellationToken);
             var results = await _util.DownloadMultiple(directory.FullName, ["file:///file.txt"], 1, false, cancellationToken);
             await Assert.That(results.Count).IsEqualTo(0);
             await Assert.That(directory.GetFiles().Length).IsEqualTo(1);
-            await Assert.That(await System.IO.File.ReadAllTextAsync(existing, cancellationToken)).IsEqualTo("original");
+            await Assert.That(await Resolve<IFileUtil>(true).Read(existing, cancellationToken: cancellationToken)).IsEqualTo("original");
         }
         finally
         {

@@ -111,7 +111,7 @@ public sealed class FileDownloadUtil : IFileDownloadUtil
                               {
                                   try
                                   {
-                                      System.IO.File.Delete(reservedPath);
+                                      await _fileUtil.Delete(reservedPath);
                                   }
                                   catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                                   {
